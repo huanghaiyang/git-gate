@@ -266,6 +266,42 @@ async fn non_github_direct_can_be_disabled() {
 }
 
 #[tokio::test]
+async fn pac_endpoint_serves_non_global_rules() {
+    let dir = test_dir("pac");
+    let engine = Engine::new(base_cfg(vec!["127.0.0.2"]), &dir);
+    let (proxy_port, _shutdown, _task) = start_proxy(engine.clone()).await;
+
+    // GET /pac：系统 / 浏览器直接来本机取 PAC 脚本
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    client.write_all(b"GET /pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut resp)).await.unwrap().unwrap();
+    let resp = String::from_utf8_lossy(&resp);
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(resp.contains("Content-Type: application/x-ns-proxy-autoconfig"), "{resp}");
+    assert!(resp.contains("Cache-Control: no-cache"), "{resp}");
+    assert!(resp.contains("function FindProxyForURL(url, host)"), "{resp}");
+    assert!(resp.contains(&format!("\"PROXY 127.0.0.1:{proxy_port}\"")), "{resp}");
+    assert!(resp.contains("\"github.com\": 1"), "{resp}");
+    assert!(resp.contains("\".githubusercontent.com\""), "{resp}");
+    assert!(resp.contains("return \"DIRECT\";"), "{resp}");
+    assert_eq!(engine.stats.snapshot().total, 0, "PAC 请求属于本机控制面，不计入代理统计");
+
+    // /proxy.pac 带查询串也可用；HEAD 只回头部不带正文
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    client
+        .write_all(b"HEAD /proxy.pac?t=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut resp)).await.unwrap().unwrap();
+    let resp = String::from_utf8_lossy(&resp);
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(resp.contains("application/x-ns-proxy-autoconfig"), "{resp}");
+    assert!(!resp.contains("FindProxyForURL"), "HEAD 响应不应包含 PAC 正文：{resp}");
+}
+
+#[tokio::test]
 async fn plain_request_to_proxy_root_returns_info() {
     let dir = test_dir("info");
     let engine = Engine::new(base_cfg(vec!["127.0.0.2"]), &dir);

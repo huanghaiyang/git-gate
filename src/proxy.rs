@@ -36,6 +36,8 @@ struct ConnectFail {
 
 /// 接收连接的主循环；`shutdown` 触发后停止接受新连接（已有连接继续跑完）。
 pub async fn serve(engine: Arc<Engine>, listener: TcpListener, mut shutdown: oneshot::Receiver<()>) {
+    // 以监听套接字的真实端口为准（GUI 下等于配置端口；测试或 --port 0 时可能是临时端口）
+    let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -50,7 +52,7 @@ pub async fn serve(engine: Arc<Engine>, listener: TcpListener, mut shutdown: one
                         }
                         let eng = engine.clone();
                         tokio::spawn(async move {
-                            handle_client(eng, stream).await;
+                            handle_client(eng, stream, local_port).await;
                         });
                     }
                     Err(_) => {
@@ -83,7 +85,7 @@ async fn read_head(client: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     }
 }
 
-async fn handle_client(engine: Arc<Engine>, mut client: TcpStream) {
+async fn handle_client(engine: Arc<Engine>, mut client: TcpStream, local_port: u16) {
     let _ = client.set_nodelay(true);
     let Some((head, leftover)) = read_head(&mut client).await else {
         return;
@@ -121,7 +123,14 @@ async fn handle_client(engine: Arc<Engine>, mut client: TcpStream) {
     }
 
     if target.starts_with('/') {
-        respond_info(&mut client, &engine.cfg().port).await;
+        let path = target.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+        let port = if local_port != 0 { local_port } else { engine.cfg().port };
+        if path == "/pac" || path == "/proxy.pac" {
+            // 非全局模式：系统 / 浏览器直接来本机取 PAC 脚本（不走代理）
+            respond_pac(&mut client, &port, method == "HEAD").await;
+        } else {
+            respond_info(&mut client, &port).await;
+        }
         return;
     }
 
@@ -134,8 +143,11 @@ async fn handle_connect(engine: &Arc<Engine>, mut client: TcpStream, host: Strin
     let cands = engine.candidates_for_host(&host).await;
     match open_upstream(engine, &host, port, &cfg, &cands).await {
         Ok(conn) => {
-            let resp = b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: GitGate/1.0\r\n\r\n";
-            if let Err(e) = client.write_all(resp).await {
+            let resp = format!(
+                "HTTP/1.1 200 Connection Established\r\nProxy-Agent: GitGate/{}\r\n\r\n",
+                env!("CARGO_PKG_VERSION")
+            );
+            if let Err(e) = client.write_all(resp.as_bytes()).await {
                 engine.request_failed();
                 engine.log_request(RequestLog {
                     kind: "CONNECT".into(),
@@ -427,10 +439,30 @@ async fn respond_error(client: &mut TcpStream, code: u16, reason: &str, detail: 
     Ok(())
 }
 
+async fn respond_pac(client: &mut TcpStream, port: &u16, head_only: bool) {
+    let body = crate::pac::pac_script(&format!("127.0.0.1:{port}"));
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\n\
+         Content-Length: {}\r\nCache-Control: no-cache, no-store, must-revalidate\r\n\
+         Pragma: no-cache\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    if head_only {
+        let _ = client.write_all(head.as_bytes()).await;
+    } else {
+        let mut resp = Vec::with_capacity(head.len() + body.len());
+        resp.extend_from_slice(head.as_bytes());
+        resp.extend_from_slice(body.as_bytes());
+        let _ = client.write_all(&resp).await;
+    }
+    let _ = client.shutdown().await;
+}
+
 async fn respond_info(client: &mut TcpStream, port: &u16) {
     let body = format!(
         "GitGate 本地隧道代理运行中\n\n\
-         代理地址：http://127.0.0.1:{port}\n\n\
+         代理地址：http://127.0.0.1:{port}\n\
+         非全局模式 PAC：http://127.0.0.1:{port}/pac （只有 GitHub 域名走隧道，其余直连）\n\n\
          git 仅 GitHub 走隧道：\n  git config --global http.https://github.com.proxy http://127.0.0.1:{port}\n\
          撤销：\n  git config --global --unset http.https://github.com.proxy\n\n\
          原理：CONNECT 隧道把 GitHub 域名接到优选 IP，TLS 仍由客户端与 GitHub 服务器端到端握手（代理不解密）。\n"

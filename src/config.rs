@@ -33,6 +33,33 @@ pub struct CustomHost {
     pub ips: Vec<String>,
 }
 
+/// 系统代理接管方式。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemProxyMode {
+    /// 全局模式：把 Windows 系统代理（ProxyServer / ProxyEnable=1）指向 GitGate，所有遵循系统代理的流量都先到 GitGate。
+    #[default]
+    Global,
+    /// 非全局模式（PAC 分流）：只设置自动配置脚本（AutoConfigURL = http://127.0.0.1:端口/pac），
+    /// 仅 GitHub 域名走 GitGate，其余网站由系统直连、不经过 GitGate；手动代理保持关闭。
+    Pac,
+}
+
+impl SystemProxyMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SystemProxyMode::Global => "全局模式",
+            SystemProxyMode::Pac => "非全局模式",
+        }
+    }
+    pub fn short(self) -> &'static str {
+        match self {
+            SystemProxyMode::Global => "全局",
+            SystemProxyMode::Pac => "非全局 · 仅 GitHub",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -54,6 +81,8 @@ pub struct Config {
     pub max_connections: usize,
     /// 非 GitHub 域名是否原样直连（关闭后这些请求返回 403）。
     pub direct_non_github: bool,
+    /// 系统代理接管方式：全局（ProxyServer 指向本机）/ 非全局（PAC 只分流 GitHub 域名）。
+    pub system_proxy_mode: SystemProxyMode,
     /// DoH 服务器（JSON 接口，如 https://doh.pub/dns-query）。
     pub doh_url: String,
     /// 追加到内置线路组的种子 IP。
@@ -76,6 +105,7 @@ impl Default for Config {
             idle_timeout_secs: 600,
             max_connections: 512,
             direct_non_github: true,
+            system_proxy_mode: SystemProxyMode::Global,
             doh_url: DEFAULT_DOH.to_string(),
             extra_seeds: Vec::new(),
             disabled_ips: Vec::new(),
@@ -156,6 +186,7 @@ mod tests {
         assert_eq!(c.port, DEFAULT_PORT);
         assert!(c.auto_start);
         assert!(c.direct_non_github);
+        assert_eq!(c.system_proxy_mode, SystemProxyMode::Global);
         assert_eq!(c.doh_url, DEFAULT_DOH);
     }
 
@@ -181,6 +212,31 @@ mod tests {
         assert_eq!(c.idle_timeout_secs, 10);
         assert_eq!(c.max_connections, 8);
         assert_eq!(c.doh_url, DEFAULT_DOH);
+    }
+
+    #[test]
+    fn legacy_config_without_proxy_mode_defaults_to_global() {
+        // 旧版 config.json 没有 system_proxy_mode 字段，必须仍能正常加载且保持原有全局行为
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".runtime")
+            .join("test-config-legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"port": 18081, "auto_start": false, "direct_non_github": true}"#).unwrap();
+        let loaded = Config::load(&path);
+        assert_eq!(loaded.port, 18081);
+        assert!(!loaded.auto_start);
+        assert_eq!(loaded.system_proxy_mode, SystemProxyMode::Global);
+
+        // 非全局模式可持久化并往返
+        let mut c = Config::default();
+        c.system_proxy_mode = SystemProxyMode::Pac;
+        c.save(&path).unwrap();
+        let again = Config::load(&path);
+        assert_eq!(again.system_proxy_mode, SystemProxyMode::Pac);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"system_proxy_mode\": \"pac\""), "枚举应序列化为小写 pac：{text}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

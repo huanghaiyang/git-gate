@@ -166,6 +166,41 @@ pub const DYNAMIC_SUFFIXES: &[&str] = &[
     ".git.io",
 ];
 
+/// 非全局模式 PAC 脚本使用的精确域名列表（必须与 [`classify`] 的判定一致，由单元测试守护）。
+pub const PAC_EXACT: &[&str] = &[
+    "github.com",
+    "www.github.com",
+    "api.github.com",
+    "codeload.github.com",
+    "raw.githubusercontent.com",
+    "github.githubassets.com",
+    "githubusercontent.com",
+    "githubassets.com",
+    "ghcr.io",
+    "github.io",
+    "git.io",
+    "github.blog",
+    "github.dev",
+    "githubstatus.com",
+    "githubcopilot.com",
+    "githubnext.com",
+];
+
+/// 非全局模式 PAC 脚本使用的后缀列表（以 `.` 开头，匹配其下所有子域名）。
+pub const PAC_SUFFIXES: &[&str] = &[
+    ".github.com",
+    ".githubusercontent.com",
+    ".githubassets.com",
+    ".github.io",
+    ".ghcr.io",
+    ".github.blog",
+    ".github.dev",
+    ".githubstatus.com",
+    ".githubcopilot.com",
+    ".githubnext.com",
+    ".git.io",
+];
+
 /// 归类结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteKind {

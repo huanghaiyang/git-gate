@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::config::{Config, CustomHost};
+use crate::config::{Config, CustomHost, SystemProxyMode};
 use crate::engine::{Engine, EngineSnapshot};
 use crate::sysproxy::{self, ProxyBackup};
 use crate::util;
@@ -30,6 +30,8 @@ pub struct SystemProxySnapshot {
     pub enabled: bool,
     pub server: String,
     pub auto_config_url: String,
+    /// 非全局模式下 GitGate 提供的 PAC 地址（`http://127.0.0.1:端口/pac`）。
+    pub pac_url: String,
     /// 是否由 GitGate 开启（退出时负责恢复）。
     pub owned: bool,
 }
@@ -199,7 +201,10 @@ impl AppState {
     /// 保存配置并热应用；端口变化且隧道正在运行时自动重启隧道（系统代理若由我们接管则一并切到新端口）。
     pub fn apply_config(&self, cfg: Config) -> Result<Config, String> {
         let cfg = cfg.sanitized();
-        let old_port = self.engine.cfg().port;
+        let old_cfg = self.engine.cfg();
+        let old_port = old_cfg.port;
+        let old_mode = old_cfg.system_proxy_mode;
+        let mode_changed = cfg.system_proxy_mode != old_mode;
         let was_running = self.is_running();
         let was_owned = self.inner.lock().map(|i| i.sys_backup.is_some()).unwrap_or(false);
         if was_running && cfg.port != old_port {
@@ -218,6 +223,11 @@ impl AppState {
                 if let Err(e) = self.enable_system_proxy() {
                     self.log_app(&format!("系统代理切换到新端口失败：{e}"));
                 }
+            }
+        } else if was_owned && mode_changed {
+            // 系统代理仍由 GitGate 接管时切换全局 / 非全局模式：立即重写注册表并更新备份
+            if let Err(e) = self.enable_system_proxy() {
+                self.log_app(&format!("切换系统代理模式失败：{e}"));
             }
         }
         self.wake();
@@ -323,11 +333,23 @@ impl AppState {
         if !cfg!(windows) {
             return Err("系统代理一键开关目前仅支持 Windows".into());
         }
+        let mode = self.engine.cfg().system_proxy_mode;
         let mut inner = self.inner.lock().unwrap();
         if let Some(mut backup) = inner.sys_backup.clone() {
-            // 已由本程序接管：只更新网关（端口可能变了）
-            sysproxy::apply_gateway(&gateway)?;
+            // 已由本程序接管：按当前模式重新写入（端口或模式可能变了）
+            let pac_url = match sysproxy::apply_mode(mode, &gateway) {
+                Ok(u) => u,
+                Err(e) => {
+                    let _ = sysproxy::restore(&backup);
+                    inner.sys_backup = None;
+                    let _ = std::fs::remove_file(&self.backup_path);
+                    drop(inner);
+                    self.wake();
+                    return Err(e);
+                }
+            };
             backup.gateway = gateway;
+            backup.pac_url = pac_url;
             let _ = self.persist_backup(&backup);
             inner.sys_backup = Some(backup);
             drop(inner);
@@ -335,8 +357,15 @@ impl AppState {
             return Ok(());
         }
         let mut backup = sysproxy::read_backup()?;
-        sysproxy::apply_gateway(&gateway)?;
+        let pac_url = match sysproxy::apply_mode(mode, &gateway) {
+            Ok(u) => u,
+            Err(e) => {
+                let _ = sysproxy::restore(&backup);
+                return Err(e);
+            }
+        };
         backup.gateway = gateway.clone();
+        backup.pac_url = pac_url.clone();
         if let Err(e) = self.persist_backup(&backup) {
             // 备份写不进去就退回原始设置，避免无法恢复
             let _ = sysproxy::restore(&backup);
@@ -344,7 +373,12 @@ impl AppState {
         }
         inner.sys_backup = Some(backup);
         drop(inner);
-        self.log_app(&format!("已开启系统代理 → {gateway}"));
+        match mode {
+            SystemProxyMode::Global => self.log_app(&format!("已开启系统代理（全局模式）→ {gateway}")),
+            SystemProxyMode::Pac => {
+                self.log_app(&format!("已开启系统代理（非全局模式 · 仅 GitHub 域名走代理）→ {pac_url}"))
+            }
+        }
         self.wake();
         Ok(())
     }
@@ -374,7 +408,10 @@ impl AppState {
         let parsed = serde_json::from_str::<ProxyBackup>(&text).ok();
         let cur = sysproxy::get_system_proxy();
         if let Some(backup) = parsed {
-            if cur.enabled && sysproxy::points_to(&cur.server, &backup.gateway) && !backup.gateway.is_empty() {
+            let stale_manual =
+                cur.enabled && sysproxy::points_to(&cur.server, &backup.gateway) && !backup.gateway.is_empty();
+            let stale_pac = sysproxy::points_to_pac(&cur.auto_config_url, &backup.pac_url);
+            if stale_manual || stale_pac {
                 let _ = sysproxy::restore(&backup);
                 self.log_app("检测到上次异常退出遗留的系统代理，已恢复原设置");
             }
@@ -418,6 +455,7 @@ impl AppState {
         };
         let cur = sysproxy::get_system_proxy();
         let proxy_addr = format!("127.0.0.1:{}", status.port);
+        let pac_url = format!("http://{proxy_addr}/pac");
         UiSnapshot {
             status,
             sysproxy: SystemProxySnapshot {
@@ -425,6 +463,7 @@ impl AppState {
                 enabled: cur.enabled,
                 server: cur.server,
                 auto_config_url: cur.auto_config_url,
+                pac_url,
                 owned,
             },
             engine: self.engine.snapshot(),

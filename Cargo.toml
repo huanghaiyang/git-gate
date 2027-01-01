@@ -1,6 +1,6 @@
 [package]
 name = "gitgate"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "GitGate —— Rust + CPUI 的 GitHub 本地隧道代理：优选 IP、自动换线、稳定访问 GitHub"

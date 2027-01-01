@@ -7,7 +7,7 @@ use cpui::{
     App, Color, ColorStop, GradientShape, IconName, Painter, Rect, Scrollbar, Theme, Ui, Waker,
 };
 
-use crate::config::Config;
+use crate::config::{Config, SystemProxyMode};
 use crate::engine::RequestLog;
 use crate::state::{AppState, UiSnapshot};
 use crate::util;
@@ -195,6 +195,29 @@ impl GitApp {
         }
     }
 
+    /// 切换系统代理接管方式（全局 / 非全局 PAC）：写入 config.json 并热生效；
+    /// 若系统代理当前由 GitGate 接管，state.apply_config 会立即按新模式重写注册表。
+    fn apply_proxy_mode(&mut self, ui: &mut Ui<'_>, mode: SystemProxyMode) {
+        let mut cfg = self.state.engine.cfg();
+        if cfg.system_proxy_mode == mode {
+            return;
+        }
+        cfg.system_proxy_mode = mode;
+        match self.state.apply_config(cfg) {
+            Ok(_) => {
+                let owned = self.snap.as_ref().map(|s| s.sysproxy.owned).unwrap_or(false);
+                let msg = match (mode, owned) {
+                    (SystemProxyMode::Global, true) => "已切换为全局模式：系统代理已指向 GitGate".to_string(),
+                    (SystemProxyMode::Pac, true) => "已切换为非全局模式：仅 GitHub 域名走 GitGate，其余网站直连".to_string(),
+                    (SystemProxyMode::Global, false) => "已选择全局模式，下次开启系统代理时生效".to_string(),
+                    (SystemProxyMode::Pac, false) => "已选择非全局模式，下次开启系统代理时生效".to_string(),
+                };
+                Self::toast(ui, msg, ToastKind::Success);
+            }
+            Err(e) => Self::toast(ui, format!("切换系统代理模式失败：{e}"), ToastKind::Error),
+        }
+    }
+
     fn render(&mut self, ui: &mut Ui<'_>) {
         ui.row().w_fill().h_fill().bg(c(BG)).gap(0).children(|ui| {
             self.render_sidebar(ui);
@@ -235,6 +258,8 @@ impl GitApp {
         let proxy_addr = snap.proxy_addr.clone();
         let owned = snap.sysproxy.owned;
         let enabled = snap.sysproxy.enabled;
+        let foreign_proxy = !owned && (enabled || !snap.sysproxy.auto_config_url.trim().is_empty());
+        let owned_mode = snap.cfg.system_proxy_mode;
         let healthy_groups = snap.engine.groups.iter().filter(|g| g.healthy > 0).count();
         let group_count = snap.engine.groups.len();
 
@@ -309,8 +334,12 @@ impl GitApp {
                                 }
                             });
                             if owned {
-                                pill(ui, "系统代理 · 已开启", c(GREEN));
-                            } else if enabled {
+                                let text = match owned_mode {
+                                    SystemProxyMode::Global => "系统代理 · 已开启（全局）",
+                                    SystemProxyMode::Pac => "系统代理 · 已开启（非全局）",
+                                };
+                                pill(ui, text, c(GREEN));
+                            } else if foreign_proxy {
                                 pill(ui, "系统代理 · 外部设置", c(AMBER));
                             } else {
                                 pill(ui, "系统代理 · 未开启", c(MUTED));
@@ -481,11 +510,13 @@ impl GitApp {
                         ui.icon(IconName::ShieldCheck).size(19.0).text_color(c(GREEN));
                     });
                 ui.column().w_fill().gap(4).children(|ui| {
+                    let mode = snap.cfg.system_proxy_mode;
+                    let foreign = !sp.owned && (sp.enabled || !sp.auto_config_url.trim().is_empty());
                     ui.row().items_center().gap(8).children(|ui| {
                         ui.text("Windows 系统代理").text_size(15.0).font_bold();
                         if sp.owned {
-                            pill(ui, "已由 GitGate 接管", c(GREEN));
-                        } else if sp.enabled {
+                            pill(ui, &format!("已由 GitGate 接管 · {}", mode.label()), c(GREEN));
+                        } else if foreign {
                             pill(ui, "当前为其他代理设置", c(AMBER));
                         } else {
                             pill(ui, "系统代理未开启", c(MUTED));
@@ -494,16 +525,54 @@ impl GitApp {
                     let desc = if !sp.supported {
                         "系统代理一键开关仅支持 Windows；当前系统请手动把 HTTPS 代理设为下方本地代理地址。".to_string()
                     } else if sp.owned {
-                        format!("系统代理已指向 {proxy_addr}：遵循系统代理的浏览器、git、curl 等程序会自动走 GitGate。关闭开关、停止隧道或退出程序时都会恢复原始设置。")
-                    } else if sp.enabled {
+                        match mode {
+                            SystemProxyMode::Global => format!(
+                                "全局模式：系统代理已指向 {proxy_addr}，遵循系统代理的浏览器、git、curl 等程序都会先到 GitGate（非 GitHub 域名由 GitGate 直连透传）。关闭开关、停止隧道或退出程序时都会恢复原始设置。"
+                            ),
+                            SystemProxyMode::Pac => format!(
+                                "非全局模式：已写入 PAC 自动配置 {}，只有 GitHub 域名走 GitGate（{proxy_addr}），其余网站由系统直连、不经过 GitGate；手动代理保持关闭。关闭开关、停止隧道或退出程序时都会恢复原始设置。",
+                                sp.pac_url
+                            ),
+                        }
+                    } else if foreign {
                         format!(
-                            "检测到系统当前开启了其他代理（{}）。打开右侧开关将接管为 GitGate（{proxy_addr}），关闭开关或退出程序时恢复为现在这份设置。",
+                            "检测到系统当前开启了其他代理（{}）。打开右侧开关将接管为 GitGate，关闭开关或退出程序时恢复为现在这份设置。",
                             current_proxy_desc(sp)
                         )
                     } else {
-                        format!("打开右侧开关后，Windows 系统代理会指向 {proxy_addr}；关闭开关、停止隧道或退出程序时自动恢复原设置。")
+                        match mode {
+                            SystemProxyMode::Global => format!(
+                                "打开右侧开关后，Windows 系统代理会指向 {proxy_addr}（全局模式）；关闭开关、停止隧道或退出程序时自动恢复原设置。"
+                            ),
+                            SystemProxyMode::Pac => format!(
+                                "打开右侧开关后，将写入 PAC 自动配置 {}（非全局模式：仅 GitHub 域名走 GitGate，其余网站直连、不经过 GitGate）；关闭开关、停止隧道或退出程序时自动恢复原设置。",
+                                sp.pac_url
+                            ),
+                        }
                     };
                     ui.text(desc).text_size(11.5).muted();
+                    ui.row().items_center().gap(8).children(|ui| {
+                        ui.text("接管方式").text_size(11.0).muted();
+                        let mut sel = mode;
+                        let changed = ui
+                            .segmented(&mut sel)
+                            .small()
+                            .aria_label("系统代理模式")
+                            .children(|group| {
+                                group.item(SystemProxyMode::Global, "全局（全部流量经 GitGate）");
+                                group.item(SystemProxyMode::Pac, "非全局（仅 GitHub 域名）");
+                            });
+                        if changed {
+                            self.apply_proxy_mode(ui, sel);
+                        }
+                        ui.text(if sel == SystemProxyMode::Global {
+                            "所有系统流量先到 GitGate 分流"
+                        } else {
+                            "其余网站系统直连，不经过 GitGate"
+                        })
+                        .text_size(10.5)
+                        .muted();
+                    });
                 });
                 let mut on = sp.owned;
                 let label = if on { "已开启" } else { "未开启" };
@@ -1042,6 +1111,31 @@ impl GitApp {
                         self.in_direct = on;
                     }
                 });
+                ui.column().w_fill().h(1).bg(c(LINE)).children(|_| {});
+                ui.row().w_fill().items_center().gap(14).children(|ui| {
+                    ui.column().w(250).gap(2).children(|ui| {
+                        ui.text("系统代理接管方式").text_size(13.5).font_semibold();
+                        ui.text("全局：系统代理指向 GitGate，所有流量先经 GitGate 分流；非全局：只写 PAC 自动配置，仅 GitHub 域名走 GitGate，其余网站系统直连。切换后立即生效并写入 config.json，系统代理已开启时自动重写。")
+                            .text_size(11.5)
+                            .muted();
+                    });
+                    let mut mode = self.state.engine.cfg().system_proxy_mode;
+                    let changed = ui
+                        .segmented(&mut mode)
+                        .small()
+                        .aria_label("系统代理模式")
+                        .children(|group| {
+                            group.item(SystemProxyMode::Global, "全局模式");
+                            group.item(SystemProxyMode::Pac, "非全局（仅 GitHub）");
+                        });
+                    if changed {
+                        self.apply_proxy_mode(ui, mode);
+                    }
+                    if ui.button("复制 PAC 地址").small().ghost().icon(IconName::Copy).clicked() {
+                        ui.copy_text(format!("http://127.0.0.1:{}/pac", snap.status.port));
+                        ui.toast("已复制 PAC 地址").success();
+                    }
+                });
             });
 
         // 自动探测参数
@@ -1225,6 +1319,7 @@ impl GitApp {
                     "不做 TLS 中间人：代理只转发加密字节流，不安装任何根证书；GitHub 域名直连候选 IP，握手时仍用原域名做 SNI，由你的程序端到端校验证书。",
                     "不修改 hosts：所有 GitHub 域名按「域名规则 → 候选 IP」在代理内部完成分流，卸载 / 退出后系统无残留。",
                     "系统代理一键开关：开启前备份原有注册表设置（ProxyEnable / ProxyServer / ProxyOverride / AutoConfigURL），关闭开关、停止隧道或退出程序时原样恢复；若程序异常退出，下次启动会自动检测并恢复。",
+                    "全局 / 非全局模式：全局模式把 ProxyServer 指向 127.0.0.1:端口；非全局模式只写 AutoConfigURL=http://127.0.0.1:端口/pac 并关闭手动代理，其余网站由系统直连、不经过 GitGate。PAC 脚本由本机 /pac 端点动态生成，不联网、不解析 DNS。",
                 ] {
                     ui.row().w_fill().gap(8).children(|ui| {
                         dot(ui, c(ACCENT), 5.0);
@@ -1311,7 +1406,7 @@ impl GitApp {
                     ("健康探测与评分", "后台对每个启用的候选做 TCP + TLS（带原域名 SNI）+ HTTP HEAD 探测，按总延迟、健康状态、连续失败次数、运行时成功记录综合评分排序；健康且更快的排最前。"),
                     ("失败自动换线", "建立连接时按评分依次尝试，某个 IP 连接失败或超时立刻换下一个并记一次「换线」；失败 IP 进入冷却（45 秒起，连续失败最长 10 分钟），连续失败两次会触发后台重新探测。"),
                     ("TLS 端到端", "代理只做 TCP 转发，不解密也不重签证书；TLS 握手由客户端和 GitHub 服务器直接完成，所以浏览器地址栏仍是合法证书，git 也不需要关闭 SSL 校验。"),
-                    ("系统代理", "开启后系统代理指向 127.0.0.1:端口，所有遵循 Windows 代理设置的程序自动生效；退出或停止隧道时自动恢复原设置，异常退出下次启动自动恢复。"),
+                    ("系统代理", "支持两种接管方式：全局模式把系统代理（ProxyServer）指向 127.0.0.1:端口，所有遵循系统代理的流量先到 GitGate；非全局模式只写 PAC 自动配置 http://127.0.0.1:端口/pac，仅 GitHub 域名走 GitGate、其余网站直连。退出或停止隧道时自动恢复原设置，异常退出下次启动自动恢复。"),
                 ] {
                     ui.row().w_fill().gap(8).children(|ui| {
                         dot(ui, c(GREEN), 5.0);
@@ -1336,6 +1431,8 @@ impl GitApp {
                     ("开启系统代理后浏览器还是不生效？", "Firefox 默认使用自己的代理设置，请在「设置 → 网络设置」里选「使用系统代理设置」或手动填 127.0.0.1 与端口；部分命令行程序需要设置 HTTPS_PROXY 环境变量；某些带内置网络栈的应用（如部分 Electron 应用、游戏启动器）不读取系统代理。"),
                     ("git clone 报证书错误或弹登录框？", "GitGate 不做 TLS 解密，证书由 GitHub 原站签发，正常不会报证书错误；若曾为旧代理安装过自签证书或设置过 http.sslVerify=false，请恢复 git 的 SSL 校验设置。"),
                     ("端口被占用怎么办？", "在「设置」里换一个端口并保存，隧道会自动重启；也可以带启动参数 --port 17890 启动。"),
+                    ("非全局模式对哪些程序生效？", "遵循 Windows 自动配置脚本（PAC）的程序生效：Edge / Chrome 等浏览器与系统 WebView、.NET Framework 程序等；Firefox 需在「网络设置」里选「使用系统代理设置」。git（libcurl）、curl 与多数命令行工具不读取 PAC，请继续用 git config 的 http.proxy 或环境变量 HTTPS_PROXY 指定 127.0.0.1:端口；在非全局模式下给 git 单独配置 GitHub 专属代理，二者互不影响。"),
+                    ("为什么非全局模式下有些非 GitHub 网站仍然访问正常？", "非全局模式只把 GitHub 相关域名指向 GitGate，其余网站由 Windows 直接连接、根本不经过 GitGate，所以不受隧道状态与 GitHub 线路波动影响，也不会经过 GitGate 的请求日志。"),
                     ("如何确认当前走的是哪个 IP？", "在「请求日志」里每条请求都会显示线路组、实际连接的 IP、是否发生换线、建立耗时与上下行流量；也可以在「线路池」里看每个 IP 的探测延迟和健康状态。"),
                 ] {
                     ui.column().w_fill().gap(3).children(|ui| {
